@@ -8,14 +8,13 @@ const TYPES = { // [button label, short label, effect on warehouse]
   damaged: ['Damaged / lost', 'Damaged / lost', -1],
   adjust: ['Stock count correction', 'Count fix', 0]
 };
-const NAV = { home: 'Overview', record: 'Record stock', products: 'Products', history: 'History', partners: 'Partners' };
+const NAV = { home: 'Overview', record: 'Record stock', products: 'Products', history: 'History' };
 const RANGES = { today: 'Today', 7: 'Last 7 days', 30: 'Last 30 days', month: 'This month', all: 'All time' };
 const ORDER = ['jumia_out', 'jumia_return', 'sale', 'in', 'return', 'damaged', 'adjust'];
 const SERIES = { jumia_out: 'Sent to Jumia', sale: 'Sold outside', jumia_return: 'Returned from Jumia' };
 
 const $ = id => document.getElementById(id);
 const h = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const money = n => 'GH₵ ' + Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const num = n => Number(n).toLocaleString('en-GH');
 const iso = d => d.toISOString().slice(0, 10);
 const today = () => iso(new Date());                 // Ghana is on UTC
@@ -23,7 +22,8 @@ const daysAgo = n => iso(new Date(Date.now() - n * 86400000));
 const niceDate = s => new Date(s.slice(0, 10) + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 const uuid = () => crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (+c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> +c / 4).toString(16));
 
-let db = { products: [], moves: [], partners: [], ledger: [] };
+const LOW = 5;                                       // alert when this many (or fewer) remain
+let db = { products: [], moves: [] };
 let range = '30', recType = 'jumia_out', editId = null, busy = false, renderNo = 0;
 let filter = { type: '', product: '', from: '', to: '', q: '' };
 
@@ -47,12 +47,12 @@ async function all(table) {            // Supabase returns at most 1000 rows per
   }
 }
 async function load() {
-  const [products, moves, partners, ledger] = await Promise.all(['products', 'moves', 'partners', 'ledger'].map(all));
+  const [products, moves] = await Promise.all(['products', 'moves'].map(all));
   const stock = {};
   for (const m of moves) if (!m.voided) stock[m.product_id] = (stock[m.product_id] || 0) + m.delta;
   products.forEach(p => p.stock = stock[p.id] || 0);
   products.sort((a, b) => a.name.localeCompare(b.name));
-  db = { products, moves, partners, ledger };
+  db = { products, moves };
 }
 
 function flash(msg, bad) {
@@ -82,9 +82,9 @@ function totals(from) {
   for (const m of live()) {
     if (m.moved_on < from) continue;
     const p = t[m.product_id] ||= {};
-    const x = p[m.type] ||= { q: 0, v: 0, c: 0, d: 0, dc: 0 };
-    x.q += m.qty; x.v += m.qty * m.unit_price; x.c += m.qty * m.unit_cost;
-    if (m.damaged) { x.d += m.qty; x.dc += m.qty * m.unit_cost; }
+    const x = p[m.type] ||= { q: 0, d: 0 };
+    x.q += m.qty;
+    if (m.damaged) x.d += m.qty;
   }
   return t;
 }
@@ -97,7 +97,9 @@ function csv(name, rows) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 const opt = (value, label, selected) => `<option value="${h(value)}"${String(value) === String(selected) ? ' selected' : ''}>${h(label)}</option>`;
-const qtyCell = p => `<span class="qty${p.stock <= p.low_at ? ' low' : ''}">${p.stock}</span>`;
+const qtyCell = p => `<span class="qty${p.stock <= LOW ? ' low' : ''}">${p.stock}</span>`;
+const lowList = () => activeProducts().filter(p => p.stock <= LOW).sort((a, b) => a.stock - b.stock);
+const leftText = p => p.stock > 0 ? p.stock + ' left' : 'out of stock';
 const noProducts = text => `<section class="panel empty"><h2>${text}</h2><p>You set each product up once. After that you just pick it from the list.</p><a class="btn" href="#products">Add products</a></section>`;
 
 /* ---------- screens ---------- */
@@ -111,31 +113,24 @@ views.home = () => {
   const t = totals(rangeStart());
   const sum = (type, f = 'q') => Object.values(t).reduce((s, x) => s + (x[type]?.[f] || 0), 0);
   const units = prods.reduce((s, p) => s + p.stock, 0);
-  const atCost = prods.reduce((s, p) => s + p.stock * p.cost, 0);
-  const atPrice = prods.reduce((s, p) => s + p.stock * p.price, 0);
   const jo = sum('jumia_out'), jr = sum('jumia_return'), os = sum('sale'), cr = sum('return');
-  const jv = sum('jumia_out', 'v') - sum('jumia_return', 'v'), ov = sum('sale', 'v') - sum('return', 'v');
-  // damaged returns never go back on the shelf, so their cost stays a loss
-  const margin = jv + ov - (sum('jumia_out', 'c') - sum('jumia_return', 'c') + sum('sale', 'c') - sum('return', 'c')) - sum('jumia_return', 'dc') - sum('return', 'dc');
+  const jd = sum('jumia_return', 'd'), broken = sum('damaged') + jd + sum('return', 'd');
 
   out += `<div class="stats">
-    <div class="stat main"><span>In the warehouse now</span><b>${num(units)}</b><small>units · ${money(atCost)} at cost · ${money(atPrice)} at selling price</small></div>
-    <div class="stat s-jumia"><span>Sent to Jumia</span><b>${num(jo)}</b><small>${money(sum('jumia_out', 'v'))}</small></div>
-    <div class="stat s-back"><span>Returned from Jumia</span><b>${num(jr)}</b><small>${jo ? Math.round(jr / jo * 100) + '% of what was sent' : money(sum('jumia_return', 'v'))}${sum('jumia_return', 'd') ? ' · ' + num(sum('jumia_return', 'd')) + ' damaged' : ''}</small></div>
-    <div class="stat s-out"><span>Sold outside Jumia</span><b>${num(os)}</b><small>${money(sum('sale', 'v'))}${cr ? ' · ' + num(cr) + ' came back' : ''}</small></div></div>
+    <div class="stat main"><span>In the warehouse now</span><b>${num(units)}</b><small>units across ${prods.length} product${prods.length === 1 ? '' : 's'}</small></div>
+    <div class="stat s-jumia"><span>Sent to Jumia</span><b>${num(jo)}</b><small>units</small></div>
+    <div class="stat s-back"><span>Returned from Jumia</span><b>${num(jr)}</b><small>${jo ? Math.round(jr / jo * 100) + '% of what was sent' : 'units'}${jd ? ' · ' + num(jd) + ' damaged' : ''}</small></div>
+    <div class="stat s-out"><span>Sold outside Jumia</span><b>${num(os)}</b><small>units${cr ? ' · ' + num(cr) + ' came back' : ''}</small></div></div>
   <div class="stats three">
-    <div class="stat"><span>Net to Jumia</span><b>${money(jv)}</b><small>${num(jo - jr)} units, before Jumia fees</small></div>
-    <div class="stat"><span>Net outside sales</span><b>${money(ov)}</b><small>${num(os - cr)} units</small></div>
-    <div class="stat"><span>Estimated gross profit</span><b>${money(margin)}</b><small>selling price minus cost, before fees and expenses</small></div></div>
+    <div class="stat"><span>Net gone to Jumia</span><b>${num(jo - jr)}</b><small>sent minus returned</small></div>
+    <div class="stat"><span>New stock received</span><b>${num(sum('in'))}</b><small>units</small></div>
+    <div class="stat"><span>Damaged / lost</span><b>${num(broken)}</b><small>including damaged returns</small></div></div>
   ${chart()}`;
 
-  const low = prods.filter(p => p.stock <= p.low_at);
-  if (low.length) out += `<section class="panel warn"><h2>Restock soon (${low.length})</h2><div class="chips">${low.map(p => `<span class="chip">${h(p.name)} <b>${p.stock > 0 ? p.stock + ' left' : 'out of stock'}</b></span>`).join('')}</div></section>`;
-
   out += `<section class="panel"><div class="head"><h2>Product by product</h2><button class="btn ghost" data-do="csv-stock">Download (Excel/CSV)</button></div>
-    <div class="scroll"><table><tr><th>Product<th class="n">In warehouse<th class="n">Sent to Jumia<th class="n">Jumia returns<th class="n">Return rate<th class="n">Sold outside<th class="n">Value at cost</tr>
+    <div class="scroll"><table><tr><th>Product<th class="n">In warehouse<th class="n">Sent to Jumia<th class="n">Jumia returns<th class="n">Return rate<th class="n">Sold outside<th>Status</tr>
     ${prods.map(p => { const g = k => t[p.id]?.[k]?.q || 0;
-      return `<tr><td><b>${h(p.name)}</b>${p.sku ? `<small>${h(p.sku)}</small>` : ''}<td class="n">${qtyCell(p)}<td class="n">${g('jumia_out')}<td class="n">${g('jumia_return')}<td class="n">${g('jumia_out') ? Math.round(g('jumia_return') / g('jumia_out') * 100) + '%' : '–'}<td class="n">${g('sale')}<td class="n">${money(p.stock * p.cost)}`; }).join('')}
+      return `<tr><td><b>${h(p.name)}</b>${p.sku ? `<small>${h(p.sku)}</small>` : ''}<td class="n">${qtyCell(p)}<td class="n">${g('jumia_out')}<td class="n">${g('jumia_return')}<td class="n">${g('jumia_out') ? Math.round(g('jumia_return') / g('jumia_out') * 100) + '%' : '–'}<td class="n">${g('sale')}<td>${p.stock <= 0 ? '<span class="tag t-damaged">Out of stock</span>' : p.stock <= LOW ? '<span class="tag t-jumia_out">Low</span>' : 'OK'}`; }).join('')}
     </table></div><p class="muted small">Warehouse figures are as of now. The Jumia and sales columns follow the period chosen above.</p></section>`;
   return out;
 };
@@ -209,7 +204,7 @@ function wireRecord() {
     jumia_out: 'Goods leaving the warehouse for Jumia.',
     jumia_return: 'Goods Jumia sent back. Tick "damaged" if a unit cannot be sold again.',
     sale: 'Sold directly: walk-in, WhatsApp, partner, anywhere except Jumia.',
-    in: 'New goods arriving from your supplier. The amount box is the cost per unit.',
+    in: 'New goods arriving from your supplier.',
     return: 'A direct customer brought goods back.',
     damaged: 'Goods in the warehouse that can no longer be sold.',
     adjust: 'Count the shelf and enter the number you actually see. The system works out the difference.'
@@ -220,7 +215,7 @@ function wireRecord() {
     const q = find.value.trim().toLowerCase();
     picker.replaceChildren(...products.filter(p => (p.name + ' ' + p.sku).toLowerCase().includes(q)).map(p => {
       const b = el('button', { type: 'button', className: 'item' + (lines.has(p.id) ? ' on' : '') },
-        el('b', { textContent: p.name }), el('small', { textContent: p.stock + ' in warehouse' }));
+        el('b', { textContent: p.name }), el('small', { textContent: p.stock + ' in warehouse' + (p.stock <= LOW ? ' · low' : ''), className: p.stock <= LOW ? 'warntext' : '' }));
       b.disabled = takes(type()) && p.stock < 1;
       b.onclick = () => add(p);
       return b;
@@ -229,11 +224,11 @@ function wireRecord() {
   function add(p) {
     const l = lines.get(p.id);
     if (l && type() !== 'adjust') l.qty = Number(l.qty || 0) + 1;
-    else if (!l) lines.set(p.id, { qty: type() === 'adjust' ? p.stock : 1, price: null, damaged: false });
+    else if (!l) lines.set(p.id, { qty: type() === 'adjust' ? p.stock : 1, damaged: false });
     draw();
   }
   function draw() {
-    const t = type(), count = t === 'adjust', priced = !count && t !== 'damaged';
+    const t = type(), count = t === 'adjust';
     box.replaceChildren(...[...lines].map(([id, l]) => {
       const p = byId(id);
       const qty = el('input', { type: 'number', min: count ? 0 : 1, step: 1, required: true, value: l.qty, inputMode: 'numeric', className: 'q' });
@@ -242,17 +237,12 @@ function wireRecord() {
       const show = () => {
         const n = Number(qty.value || 0);
         const next = count ? n : p.stock + (takes(t) ? -n : l.damaged ? 0 : n);
-        after.textContent = `Warehouse: ${p.stock} → ${next}`;
+        after.textContent = `Warehouse: ${p.stock} → ${next}${next >= 0 && next <= LOW ? ' (low stock)' : ''}`;
         after.classList.toggle('bad', next < 0);
       };
       qty.oninput = () => { l.qty = qty.value; show(); };
       const row = el('div', { className: 'line' }, el('div', { className: 'who' }, el('b', { textContent: p.name }), after),
         el('label', {}, count ? 'Counted' : 'Quantity', qty));
-      if (priced) {
-        const price = el('input', { type: 'number', min: 0, step: '0.01', value: l.price ?? (t === 'in' ? p.cost : p.price) });
-        price.oninput = () => l.price = price.value;
-        row.append(el('label', {}, t === 'in' ? 'Unit cost' : 'Unit price', price));
-      }
       if (t === 'jumia_return' || t === 'return') {
         const d = el('input', { type: 'checkbox', checked: l.damaged });
         d.onchange = () => { l.damaged = d.checked; show(); };
@@ -276,7 +266,7 @@ function wireRecord() {
   }
   find.oninput = drawPicker;
   find.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); picker.querySelector('.item:not(:disabled)')?.click(); } };
-  rec.querySelectorAll('input[name=type]').forEach(r => r.onchange = () => { recType = type(); lines.forEach(l => l.price = null); draw(); });
+  rec.querySelectorAll('input[name=type]').forEach(r => r.onchange = () => { recType = type(); draw(); });
   rec.onsubmit = async e => {
     e.preventDefault();
     const f = new FormData(rec), t = type();
@@ -286,7 +276,7 @@ function wireRecord() {
     const ok = await act(async () => {
       result = await rpc('record_stock', {
         p_type: t, p_date: f.get('date'), p_ref: f.get('ref') || '', p_customer: f.get('customer') || '', p_note: f.get('note') || '', p_batch: batch,
-        p_lines: [...lines].map(([pid, l]) => ({ pid, qty: String(l.qty), price: l.price ?? '', damaged: l.damaged }))
+        p_lines: [...lines].map(([pid, l]) => ({ pid, qty: String(l.qty), damaged: l.damaged }))
       });
     });
     if (!ok) { save.disabled = false; return; }
@@ -294,6 +284,8 @@ function wireRecord() {
     if (result.saved) flash(`${TYPES[t][1]}: saved ${result.saved} product${result.saved > 1 ? 's' : ''}.`);
     else if (!result.warnings.length) flash('Nothing to change: the count already matches.');
     result.warnings.forEach(w => flash(w, true));
+    const nowLow = lowList().filter(p => lines.has(p.id));
+    if (nowLow.length) flash('Low stock alert: ' + nowLow.map(p => `${p.name} (${leftText(p)})`).join(', ') + '.', true);
   };
   draw();
 }
@@ -305,19 +297,16 @@ views.products = () => {
     <form data-form="product" class="fields">
       <label class="wide">Product name<input name="name" required maxlength="150" value="${h(e?.name)}"></label>
       <label>Code / SKU<input name="sku" maxlength="40" value="${h(e?.sku)}"></label>
-      <label>Cost per unit (GH₵)<input name="cost" type="number" step="0.01" min="0" required value="${h(e?.cost)}"></label>
-      <label>Selling price (GH₵)<input name="price" type="number" step="0.01" min="0" required value="${h(e?.price)}"></label>
-      <label>Warn me when stock is at<input name="low" type="number" min="0" value="${h(e?.low_at ?? 5)}"></label>
       ${e ? '' : '<label>Quantity in warehouse today<input name="qty" type="number" min="0" value="0"></label>'}
       <div class="actions"><button class="btn">${e ? 'Save changes' : 'Add product'}</button>${e ? ' <button type="button" class="link" data-do="cancel">Cancel</button>' : ''}</div>
     </form>
     ${e ? '' : `<details><summary>Add many at once</summary><form data-form="bulk">
-      <p class="muted small">One product per line: <b>name, code, cost, selling price, quantity</b>. You can paste columns straight from Excel.</p>
-      <textarea name="rows" rows="6" placeholder="Blender 1.5L, BL-15, 120, 210, 30"></textarea><button class="btn">Add all</button></form></details>`}
+      <p class="muted small">One product per line: <b>name, code, quantity</b>. You can paste columns straight from Excel.</p>
+      <textarea name="rows" rows="6" placeholder="Blender 1.5L, BL-15, 30"></textarea><button class="btn">Add all</button></form></details>`}
   </section>
   <section class="panel"><h2>Your products</h2>
-    ${active.length ? `<div class="scroll"><table><tr><th>Product<th>Code<th class="n">Cost<th class="n">Price<th class="n">In warehouse<th></tr>
-    ${active.map(p => `<tr><td><b>${h(p.name)}</b><td>${h(p.sku)}<td class="n">${money(p.cost)}<td class="n">${money(p.price)}<td class="n">${qtyCell(p)}<td class="acts"><button class="link edit" data-do="edit" data-id="${p.id}">Edit</button><button class="link" data-do="archive" data-id="${p.id}">Archive</button>`).join('')}</table></div>` : '<p class="muted">Nothing here yet.</p>'}
+    ${active.length ? `<div class="scroll"><table><tr><th>Product<th>Code<th class="n">In warehouse<th></tr>
+    ${active.map(p => `<tr><td><b>${h(p.name)}</b><td>${h(p.sku)}<td class="n">${qtyCell(p)}<td class="acts"><button class="link edit" data-do="edit" data-id="${p.id}">Edit</button><button class="link" data-do="archive" data-id="${p.id}">Archive</button>`).join('')}</table></div>` : '<p class="muted">Nothing here yet.</p>'}
     ${gone.length ? `<details><summary>Archived (${gone.length})</summary>${gone.map(p => `<div class="restore"><span>${h(p.name)} (${p.stock} units)</span><button class="link" data-do="restore" data-id="${p.id}">Restore</button></div>`).join('')}</details>` : ''}
   </section>`;
 };
@@ -338,31 +327,9 @@ views.history = () => {
     <label>From<input type="date" name="from" value="${h(filter.from)}"></label><label>To<input type="date" name="to" value="${h(filter.to)}"></label>
     <label>Order no. / customer / note<input name="q" value="${h(filter.q)}"></label>
     <div class="actions"><button class="btn">Filter</button> <button type="button" class="link" data-do="clear">Clear</button></div></form></section>
-  <section class="panel">${rows.length ? `<div class="scroll"><table><tr><th>Date<th>Type<th>Product<th class="n">Qty<th class="n">Warehouse<th class="n">Amount<th>Reference<th>Customer<th>Note<th></tr>
-    ${rows.slice(0, 300).map(m => `<tr${m.voided ? ' class="void"' : ''}><td>${niceDate(m.moved_on)}<td><span class="tag t-${m.type}">${TYPES[m.type][1]}</span>${m.damaged ? ' <span class="tag t-damaged">damaged</span>' : ''}<td>${h(byId(m.product_id)?.name)}<td class="n">${m.qty}<td class="n">${m.delta > 0 ? '+' : ''}${m.delta}<td class="n">${money(m.qty * m.unit_price)}<td>${h(m.ref)}<td>${h(m.customer)}<td>${h(m.note)}<td class="acts">${m.voided ? 'Undone' : `<button class="link" data-do="void" data-id="${m.id}">Undo</button>`}`).join('')}
+  <section class="panel">${rows.length ? `<div class="scroll"><table><tr><th>Date<th>Type<th>Product<th class="n">Qty<th class="n">Warehouse<th>Reference<th>Customer<th>Note<th></tr>
+    ${rows.slice(0, 300).map(m => `<tr${m.voided ? ' class="void"' : ''}><td>${niceDate(m.moved_on)}<td><span class="tag t-${m.type}">${TYPES[m.type][1]}</span>${m.damaged ? ' <span class="tag t-damaged">damaged</span>' : ''}<td>${h(byId(m.product_id)?.name)}<td class="n">${m.qty}<td class="n">${m.delta > 0 ? '+' : ''}${m.delta}<td>${h(m.ref)}<td>${h(m.customer)}<td>${h(m.note)}<td class="acts">${m.voided ? 'Undone' : `<button class="link" data-do="void" data-id="${m.id}">Undo</button>`}`).join('')}
     </table></div>${rows.length > 300 ? '<p class="muted small">Showing the latest 300. Use the filters or the download for older entries.</p>' : ''}` : '<p class="muted">No entries found.</p>'}</section>`;
-};
-
-views.partners = () => {
-  const list = db.partners.map(p => {
-    const e = db.ledger.filter(l => l.partner_id === p.id);
-    const o = e.filter(l => l.type === 'owed').reduce((s, l) => s + Number(l.amount), 0);
-    const k = e.filter(l => l.type === 'paid').reduce((s, l) => s + Number(l.amount), 0);
-    return { ...p, o, k };
-  }).sort((a, b) => (b.o - b.k) - (a.o - a.k));
-  let out = `<div class="head"><h1>Partners owing us</h1><span class="muted">Outstanding: <b>${money(list.reduce((s, x) => s + x.o - x.k, 0))}</b></span></div>
-  <section class="panel"><h2>Add a partner</h2><form data-form="partner" class="fields"><label>Name<input name="name" required maxlength="120"></label><label>Phone<input name="phone" maxlength="40"></label><div class="actions"><button class="btn">Add partner</button></div></form></section>`;
-  if (!list.length) return out;
-  return out + `<section class="panel"><h2>Record money</h2><form data-form="ledger" class="fields">
-    <label>Partner<select name="pid">${list.map(p => opt(p.id, p.name)).join('')}</select></label>
-    <label>What happened<select name="type"><option value="owed">They took goods / owe us</option><option value="paid">They paid us</option></select></label>
-    <label>Amount (GH₵)<input name="amount" type="number" step="0.01" min="0.01" required></label><label>Items / note<input name="note" maxlength="255"></label>
-    <div class="actions"><button class="btn">Save</button></div></form>
-    <p class="muted small">This tracks money only. To take the goods out of the warehouse, record them under "Sold outside Jumia".</p></section>
-  <section class="panel"><h2>Balances</h2><div class="scroll"><table><tr><th>Partner<th>Phone<th class="n">Owed<th class="n">Paid<th class="n">Balance</tr>
-    ${list.map(p => `<tr><td>${h(p.name)}<td>${h(p.phone)}<td class="n">${money(p.o)}<td class="n">${money(p.k)}<td class="n"><b>${money(p.o - p.k)}</b>`).join('')}</table></div>
-  <details><summary>Recent entries</summary><div class="scroll"><table><tr><th>Date<th>Partner<th>Type<th class="n">Amount<th>Note</tr>
-    ${db.ledger.slice(-50).reverse().map(l => `<tr><td>${niceDate(l.created_at)}<td>${h(db.partners.find(p => p.id === l.partner_id)?.name)}<td>${l.type === 'paid' ? 'Paid' : 'Owes'}<td class="n">${money(l.amount)}<td>${h(l.note)}`).join('')}</table></div></details></section>`;
 };
 
 /* ---------- routing and events ---------- */
@@ -370,7 +337,9 @@ const page = () => location.hash.slice(1) in NAV ? location.hash.slice(1) : 'hom
 function draw() {
   const p = page();
   document.title = NAV[p] + ' · Spenzit Stock';
-  $('nav').innerHTML = Object.entries(NAV).map(([k, l]) => `<a href="#${k}"${k === p ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
+  $('nav').innerHTML = Object.entries(NAV).map(([k, l]) => `<a href="#${k}"${k === p ? ' class="on" aria-current="page"' : ''}>${l}${k === 'home' && lowList().length ? `<em class="badge">${lowList().length}</em>` : ''}</a>`).join('');
+  const low = lowList();
+  $('alert').innerHTML = low.length ? `<section class="alert" role="alert"><b>⚠ Low stock: ${low.length} product${low.length > 1 ? 's' : ''} at ${LOW} or fewer</b><div class="chips">${low.map(x => `<span class="chip">${h(x.name)} <b>${leftText(x)}</b></span>`).join('')}</div></section>` : '';
   $('view').innerHTML = views[p]();
   $('tip').hidden = true;
   if (p === 'record') wireRecord();
@@ -409,13 +378,13 @@ $('view').addEventListener('click', async e => {
     case 'restore': await change(() => rpc('set_product_active', { p_id: id, p_on: true }), 'Product restored.'); break;
     case 'void': if (confirm('Undo this entry? The stock will be recalculated.')) await change(() => rpc('void_move', { p_id: id }), 'Entry undone and stock recalculated.'); break;
     case 'csv-history':
-      csv('spenzit-history', [['Date', 'Type', 'Product', 'SKU', 'Quantity', 'Warehouse change', 'Unit price', 'Reference', 'Customer', 'Note', 'Damaged', 'Undone'],
-        ...db.moves.slice().reverse().map(m => [m.moved_on, TYPES[m.type][1], byId(m.product_id)?.name, byId(m.product_id)?.sku, m.qty, m.delta, m.unit_price, m.ref, m.customer, m.note, m.damaged ? 'yes' : '', m.voided ? 'yes' : ''])]);
+      csv('spenzit-history', [['Date', 'Type', 'Product', 'SKU', 'Quantity', 'Warehouse change', 'Reference', 'Customer', 'Note', 'Damaged', 'Undone'],
+        ...db.moves.slice().reverse().map(m => [m.moved_on, TYPES[m.type][1], byId(m.product_id)?.name, byId(m.product_id)?.sku, m.qty, m.delta, m.ref, m.customer, m.note, m.damaged ? 'yes' : '', m.voided ? 'yes' : ''])]);
       break;
     case 'csv-stock': {
       const t = totals(rangeStart());
-      csv('spenzit-stock', [['Product', 'SKU', 'In warehouse now', `Sent to Jumia (${RANGES[range]})`, 'Returned from Jumia', 'Sold outside Jumia', 'Received', 'Stock value at cost'],
-        ...activeProducts().map(p => { const g = k => t[p.id]?.[k]?.q || 0; return [p.name, p.sku, p.stock, g('jumia_out'), g('jumia_return'), g('sale'), g('in'), p.stock * p.cost]; })]);
+      csv('spenzit-stock', [['Product', 'SKU', 'In warehouse now', `Sent to Jumia (${RANGES[range]})`, 'Returned from Jumia', 'Sold outside Jumia', 'Received', 'Low stock'],
+        ...activeProducts().map(p => { const g = k => t[p.id]?.[k]?.q || 0; return [p.name, p.sku, p.stock, g('jumia_out'), g('jumia_return'), g('sale'), g('in'), p.stock <= LOW ? 'yes' : '']; })]);
     }
   }
 });
@@ -428,7 +397,7 @@ $('view').addEventListener('submit', async e => {
   if (form.dataset.form === 'filter') { filter = f; draw(); return; }
   if (form.dataset.form === 'product') {
     const id = editId;
-    if (await act(() => rpc('save_product', { p_id: id, p_name: f.name, p_sku: f.sku.trim(), p_cost: Number(f.cost), p_price: Number(f.price), p_low: Number(f.low || 0), p_qty: Number(f.qty || 0) }))) {
+    if (await act(() => rpc('save_product', { p_id: id, p_name: f.name, p_sku: f.sku.trim(), p_qty: Number(f.qty || 0) }))) {
       editId = null; await render(); flash(id ? 'Product updated.' : `${f.name} added.`);
     }
   } else if (form.dataset.form === 'bulk') {
@@ -436,20 +405,15 @@ $('view').addEventListener('submit', async e => {
     await act(async () => {
       for (const [i, line] of f.rows.split(/\r?\n/).entries()) {
         if (!line.trim()) continue;
-        const [name = '', sku = '', cost = '', price = '', qty = ''] = line.split(line.includes('\t') ? '\t' : ',').map(s => s.trim());
-        const bad = [cost, price, qty].find(v => v !== '' && !(Number(v) >= 0));
-        if (bad !== undefined) { problems.push(`Line ${i + 1} skipped: "${bad}" is not a number`); continue; }
-        try { await rpc('save_product', { p_id: null, p_name: name, p_sku: sku, p_cost: Number(cost), p_price: Number(price), p_low: 5, p_qty: Math.floor(Number(qty)) }); added++; }
+        const [name = '', sku = '', qty = ''] = line.split(line.includes('\t') ? '\t' : ',').map(s => s.trim());
+        if (qty !== '' && !/^\d+$/.test(qty)) { problems.push(`Line ${i + 1} skipped: "${qty}" is not a whole number`); continue; }
+        try { await rpc('save_product', { p_id: null, p_name: name, p_sku: sku, p_qty: Number(qty) }); added++; }
         catch (err) { problems.push(`Line ${i + 1} skipped: ${err.message}`); }
       }
     });
     await render();
     problems.forEach(m => flash(m, true));
     flash(`Added ${added} product${added === 1 ? '' : 's'}.`);
-  } else if (form.dataset.form === 'partner') {
-    await change(() => rpc('add_partner', { p_name: f.name, p_phone: f.phone }), 'Partner added.');
-  } else if (form.dataset.form === 'ledger') {
-    await change(() => rpc('add_ledger', { p_partner: Number(f.pid), p_type: f.type, p_amount: Number(f.amount), p_note: f.note }), 'Saved.');
   }
 });
 

@@ -6,9 +6,6 @@ create table if not exists products(
   id bigint generated always as identity primary key,
   name text not null check (length(name) between 1 and 150),
   sku text not null default '' check (length(sku) <= 40),
-  cost numeric(12,2) not null default 0 check (cost >= 0),
-  price numeric(12,2) not null default 0 check (price >= 0),
-  low_at int not null default 5 check (low_at >= 0),
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
@@ -20,8 +17,6 @@ create table if not exists moves(
   type text not null check (type in ('in','jumia_out','jumia_return','sale','return','damaged','adjust')),
   qty int not null check (qty > 0),
   delta int not null,                       -- effect on the warehouse
-  unit_price numeric(12,2) not null default 0,
-  unit_cost numeric(12,2) not null default 0,
   ref text not null default '',
   customer text not null default '',
   note text not null default '',
@@ -34,27 +29,20 @@ create table if not exists moves(
 create index if not exists moves_product on moves (product_id);
 create index if not exists moves_batch on moves (batch);
 
-create table if not exists partners(
-  id bigint generated always as identity primary key,
-  name text not null check (length(name) between 1 and 120),
-  phone text not null default ''
-);
-create table if not exists ledger(
-  id bigint generated always as identity primary key,
-  partner_id bigint not null references partners(id),
-  type text not null check (type in ('owed','paid')),
-  amount numeric(12,2) not null check (amount > 0),
-  note text not null default '',
-  created_at timestamptz not null default now()
-);
+-- If you ran the earlier version of this file, this removes the money parts.
+alter table products drop column if exists cost, drop column if exists price, drop column if exists low_at;
+alter table moves drop column if exists unit_price, drop column if exists unit_cost;
+drop function if exists save_product(bigint,text,text,numeric,numeric,int,int);
+drop function if exists add_partner(text,text);
+drop function if exists add_ledger(bigint,text,numeric,text);
+drop table if exists ledger;
+drop table if exists partners;
 
 alter table products enable row level security;
 alter table moves enable row level security;
-alter table partners enable row level security;
-alter table ledger enable row level security;
 
 do $$ declare t text; begin
-  foreach t in array array['products','moves','partners','ledger'] loop
+  foreach t in array array['products','moves'] loop
     execute format('drop policy if exists read_all on %I', t);
     execute format('create policy read_all on %I for select to anon, authenticated using (true)', t);
     execute format('revoke all on %I from anon, authenticated', t);
@@ -67,14 +55,14 @@ language sql stable set search_path = public as
 $$ select coalesce(sum(delta),0)::int from moves where product_id = p_id and not voided $$;
 
 -- Saves several products in one go: all lines save, or none do.
--- p_lines: [{"pid":1,"qty":2,"price":210,"damaged":false}]. For 'adjust', qty = number counted.
+-- p_lines: [{"pid":1,"qty":2,"damaged":false}]. For 'adjust', qty = number counted.
 create or replace function record_stock(
   p_type text, p_lines jsonb, p_date date default null, p_ref text default '',
   p_customer text default '', p_note text default '', p_batch uuid default null
 ) returns json
 language plpgsql security definer set search_path = public as $$
 declare
-  l jsonb; p products; n int; have int; d int; dmg boolean; price numeric; out_now int;
+  l jsonb; p products; n int; have int; d int; dmg boolean; out_now int;
   saved int := 0; warns text[] := '{}';
   today date := (now() at time zone 'Africa/Accra')::date;
 begin
@@ -115,11 +103,8 @@ begin
       if n > out_now then warns := warns || (p.name || ': more returned from Jumia than recorded as sent. Please check.'); end if;
     end if;
 
-    price := coalesce(nullif(l->>'price','')::numeric, case when p_type = 'in' then p.cost else p.price end);
-    if price < 0 then raise exception 'Price cannot be negative.'; end if;
-
-    insert into moves(product_id,type,qty,delta,unit_price,unit_cost,ref,customer,note,moved_on,damaged,batch)
-    values (p.id, p_type, n, d, price, case when p_type = 'in' then price else p.cost end,
+    insert into moves(product_id,type,qty,delta,ref,customer,note,moved_on,damaged,batch)
+    values (p.id, p_type, n, d,
       left(coalesce(p_ref,''),60), left(coalesce(p_customer,''),120), left(coalesce(p_note,''),255),
       least(coalesce(p_date, today), today), dmg, p_batch);
     saved := saved + 1;
@@ -144,7 +129,7 @@ end $$;
 
 -- p_id null = new product (p_qty becomes its opening stock)
 create or replace function save_product(
-  p_id bigint, p_name text, p_sku text, p_cost numeric, p_price numeric, p_low int, p_qty int default 0
+  p_id bigint, p_name text, p_sku text, p_qty int default 0
 ) returns bigint
 language plpgsql security definer set search_path = public as $$
 declare v_id bigint;
@@ -154,15 +139,13 @@ begin
   if exists(select 1 from products where lower(name) = lower(p_name) and id is distinct from p_id) then
     raise exception '"%" is already in your product list.', p_name; end if;
   if p_id is null then
-    insert into products(name,sku,cost,price,low_at)
-    values (p_name, coalesce(p_sku,''), coalesce(p_cost,0), coalesce(p_price,0), coalesce(p_low,5))
+    insert into products(name,sku) values (p_name, coalesce(p_sku,''))
     returning id into v_id;
     if coalesce(p_qty,0) > 0 then
       perform record_stock('in', jsonb_build_array(jsonb_build_object('pid',v_id,'qty',p_qty)), null, '', '', 'Opening stock');
     end if;
   else
-    update products set name = p_name, sku = coalesce(p_sku,''), cost = coalesce(p_cost,0),
-      price = coalesce(p_price,0), low_at = coalesce(p_low,5) where id = p_id returning id into v_id;
+    update products set name = p_name, sku = coalesce(p_sku,'') where id = p_id returning id into v_id;
   end if;
   return v_id;
 end $$;
@@ -171,13 +154,5 @@ create or replace function set_product_active(p_id bigint, p_on boolean) returns
 language sql security definer set search_path = public as
 $$ update products set active = p_on where id = p_id $$;
 
-create or replace function add_partner(p_name text, p_phone text) returns void
-language sql security definer set search_path = public as
-$$ insert into partners(name,phone) values (btrim(p_name), coalesce(p_phone,'')) $$;
-
-create or replace function add_ledger(p_partner bigint, p_type text, p_amount numeric, p_note text) returns void
-language sql security definer set search_path = public as
-$$ insert into ledger(partner_id,type,amount,note) values (p_partner, p_type, p_amount, left(coalesce(p_note,''),255)) $$;
-
-revoke execute on function record_stock, void_move, save_product, set_product_active, add_partner, add_ledger from public;
-grant execute on function record_stock, void_move, save_product, set_product_active, add_partner, add_ledger to anon, authenticated;
+revoke execute on function record_stock, void_move, save_product, set_product_active from public;
+grant execute on function record_stock, void_move, save_product, set_product_active to anon, authenticated;

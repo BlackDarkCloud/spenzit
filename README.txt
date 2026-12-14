@@ -3,6 +3,7 @@ SPENZIT - NETLIFY + SUPABASE SETUP
 A. Database (Supabase)
   1. supabase.com > New project.
   2. SQL Editor > New query > paste all of supabase/schema.sql > Run.
+     (Ran the earlier version already? Run this one too. It removes the money and partner data.)
   3. Copy the Project URL and the PUBLISHABLE key (Project Settings > API Keys).
 
 B. Website
@@ -14,7 +15,8 @@ B. Website
 DAILY USE
   Products: add each product once (or paste many at once).
   Record stock: choose what happened, tap the products, Save.
-  Overview: warehouse stock, Jumia sends and returns, outside sales, profit estimate, low stock.
+  Overview: warehouse stock, Jumia sends and returns, outside sales, damaged.
+  Alerts: any product with 5 or fewer left is flagged in red on every screen.
   History: search, undo a mistake, download for Excel.
 
 NOTE ON ACCESS
